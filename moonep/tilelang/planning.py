@@ -84,6 +84,18 @@ class MoonEPCommPlan:
         )
 
 
+def _check_plan_tensor(
+    tensor: torch.Tensor, name: str, shape: tuple[int, ...], device: torch.device
+) -> None:
+    assert tensor.dtype == torch.int32 and tensor.is_contiguous(), (
+        f"{name} must be contiguous int32"
+    )
+    assert tuple(tensor.shape) == shape, (
+        f"{name} must be shape {shape}, got {tuple(tensor.shape)}"
+    )
+    assert tensor.device == device, f"{name} must be on {device}"
+
+
 def _validate_dedup_plan(
     ctx: dict, plan: MoonEPCommPlan, device: torch.device
 ) -> None:
@@ -91,18 +103,9 @@ def _validate_dedup_plan(
     assert isinstance(plan, MoonEPCommPlan)
     assert plan.NvS == NvS
 
-    def check(tensor, name, shape):
-        assert tensor.dtype == torch.int32 and tensor.is_contiguous(), (
-            f"{name} must be contiguous int32"
-        )
-        assert tuple(tensor.shape) == shape, (
-            f"{name} must be shape {shape}, got {tuple(tensor.shape)}"
-        )
-        assert tensor.device == device, f"{name} must be on {device}"
-
-    check(plan.dup_groups, "dup_groups", (NvS, 3))
-    check(plan.dup_loffs, "dup_loffs", (NvS,))
-    check(plan.dup_counts, "dup_counts", (2,))
+    _check_plan_tensor(plan.dup_groups, "dup_groups", (NvS, 3), device)
+    _check_plan_tensor(plan.dup_loffs, "dup_loffs", (NvS,), device)
+    _check_plan_tensor(plan.dup_counts, "dup_counts", (2,), device)
 
 
 def allocate_planning_outputs(ctx: dict) -> tuple[MoonEPCommPlan, torch.Tensor]:

@@ -20,9 +20,6 @@ def _compile_reduce_duplicates(*, NvS: int, H: int, num_sms: int):
     full_chunks = H // _BULK_HIDDEN
     bulk_hidden = full_chunks * _BULK_HIDDEN
     tail_pairs = (H - bulk_hidden) // 2
-    paired_chunk_rounds = (
-        full_chunks + 2 * _WARPS - 1
-    ) // (2 * _WARPS)
 
     def build():
         import tilelang
@@ -53,20 +50,13 @@ def _compile_reduce_duplicates(*, NvS: int, H: int, num_sms: int):
                     primary = T.cast(groups[group_index * 3], T.int64)
                     begin = groups[group_index * 3 + 1]
                     count = groups[group_index * 3 + 2]
-                    for round_idx in T.serial(paired_chunk_rounds):
-                        chunk0 = warp + round_idx * 2 * _WARPS
-                        chunk0_valid = chunk0 < full_chunks
-                        chunk0_safe = T.if_then_else(
-                            chunk0_valid, chunk0, 0
-                        )
+                    for chunk0 in T.serial(warp, full_chunks, 2 * _WARPS):
                         chunk1 = chunk0 + _WARPS
                         sums0 = T.alloc_local((8,), T.float32)
                         sums1 = T.alloc_local((8,), T.float32)
                         values0 = T.alloc_local((8,), T.bfloat16)
                         values1 = T.alloc_local((8,), T.bfloat16)
-                        primary0 = (
-                            primary * H + chunk0_safe * _BULK_HIDDEN
-                        )
+                        primary0 = primary * H + chunk0 * _BULK_HIDDEN
                         primary1 = primary * H + chunk1 * _BULK_HIDDEN
                         values0[0:8] = T.reinterpret(
                             fast_bulk_load_512(
@@ -90,9 +80,7 @@ def _compile_reduce_duplicates(*, NvS: int, H: int, num_sms: int):
 
                         for duplicate in T.serial(count):
                             row = T.cast(loffs[begin + duplicate], T.int64)
-                            source0 = (
-                                row * H + chunk0_safe * _BULK_HIDDEN
-                            )
+                            source0 = row * H + chunk0 * _BULK_HIDDEN
                             values0[0:8] = T.reinterpret(
                                 fast_bulk_load_512(
                                     hidden[0], source0 * 2, T.bool(False)
@@ -150,13 +138,12 @@ def _compile_reduce_duplicates(*, NvS: int, H: int, num_sms: int):
                                     )
                                     << 16
                                 )
-                        if chunk0_valid:
-                            fast_bulk_store_512(
-                                hidden[0],
-                                primary0 * 2,
-                                packed0[T.Ramp(0, 1, 4)],
-                                T.bool(False),
-                            )
+                        fast_bulk_store_512(
+                            hidden[0],
+                            primary0 * 2,
+                            packed0[T.Ramp(0, 1, 4)],
+                            T.bool(False),
+                        )
                         if chunk1 < full_chunks:
                             fast_bulk_store_512(
                                 hidden[0],

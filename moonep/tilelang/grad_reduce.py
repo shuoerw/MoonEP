@@ -553,6 +553,9 @@ def _compile_grad_reduce(
             target="ppu",
             compile_flags=["--dopt=3"],
             pass_configs={
+                tilelang.ppu.PassConfigKey.TL_PPU_D2D_DISPATCH_PINGPONG: True,
+                tilelang.ppu.PassConfigKey.TL_PPU_ONE_BATCH_PER_CE: False,
+                tilelang.ppu.PassConfigKey.TL_PPU_TB_PER_CU: 1,
                 # Shared tables are published once behind T.sync_threads() and
                 # then read-only, so per-access sync is unnecessary; the pass
                 # also rejects shared reads inside the warp-strided work loop.

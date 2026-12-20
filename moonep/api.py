@@ -58,7 +58,6 @@ import torch
 import torch.distributed as dist
 
 from . import _C
-from .constants import DEDUP_BUILDER_WARPS
 
 IS_PPU = bool(getattr(_C, "TILELANG_PPU_BUILD", False))
 
@@ -174,15 +173,14 @@ def _log_context_buffer_size(ctx: dict) -> None:
             'z',
             'local_hist',
             'grid_sync_bar',
-            'primary_packed',
             'kmask',
             'kidx_to_loff',
-            'builder_bar',
         )
     )
 
-    if 'weight_slot_route' in ctx:
-        local_temp_bytes += tensor_nbytes(ctx['weight_slot_route'])
+    if not IS_PPU:
+        local_temp_bytes += tensor_nbytes(ctx['primary_packed'])
+        local_temp_bytes += tensor_nbytes(ctx['builder_bar'])
     total_buffer_bytes = hidden_chunk_bytes + meta_chunk_bytes + local_temp_bytes
 
     log_lines = [
@@ -285,7 +283,10 @@ def _create_context(
             raise TypeError(f"H must be a positive even int, got {type(H).__name__}")
         if H <= 0 or H % 2:
             raise ValueError(f"H must be a positive even int, got {H}")
-        assert 1 <= K <= 32, f"K must be in [1, 32], got {K}"
+        if not isinstance(K, int) or isinstance(K, bool):
+            raise TypeError(f"K must be an int in [1, 32], got {type(K).__name__}")
+        if not 1 <= K <= 32:
+            raise ValueError(f"K must be in [1, 32], got {K}")
     N = S * K
     dev = f"cuda:{device}"
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
@@ -310,10 +311,6 @@ def _create_context(
     # The physical allocation is aligned separately to VMM granularity below.
     token_padding_extra = (token_padding - 1) * 2 * epn
     NvS = _align_up(NvS_capacity + token_padding_extra, token_padding)
-    if IS_PPU:
-        assert NvS < (1 << 24), (
-            f"NvS={NvS} exceeds the 24-bit local-row field used by the duplicate map"
-        )
 
     # ================================================================
     # Planning constexpr computation and int32 range guards
@@ -421,22 +418,9 @@ def _create_context(
     # (sentinel-bit flip), allocated once and shared by planning/dispatch/
     # combine/inter_rank, with no per-launch zeroing needed.
     grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
-    # Dispatch builder scratch for fresh planning. ``kidx_to_loff`` maps each
-    # (source rank, token, topk index) key to the local NvS slot used later when
-    # expanding duplicate groups. ``builder_bar`` is a self-resetting TAG
-    # counter, so it is initialized once like grid_sync_bar.
-    primary_packed = torch.empty(R * S, dtype=torch.int32, device=dev)
+    # Map each (source rank, token, top-k index) to its local duplicate slot.
     kmask = torch.empty(R * S, dtype=torch.int32, device=dev)
     kidx_to_loff = torch.empty(R * S * K, dtype=torch.int32, device=dev)
-    if IS_PPU:
-        # Invert each destination slot to its owning route, followed by one
-        # owned-slot count per aligned 32-slot window.
-        weight_slot_route = torch.empty(
-            R * NvS + (R * NvS + 31) // 32,
-            dtype=torch.int32,
-            device=dev,
-        )
-    builder_bar = torch.zeros(1, dtype=torch.int32, device=dev)
 
     ctx = {
         'rank': rank,
@@ -469,10 +453,8 @@ def _create_context(
         'z': z,
         'local_hist': local_hist,
         'grid_sync_bar': grid_sync_bar,
-        'primary_packed': primary_packed,
         'kmask': kmask,
         'kidx_to_loff': kidx_to_loff,
-        'builder_bar': builder_bar,
         'num_vblocks': num_vblocks,
         # Local views
         'hidden_buf_local': hidden_buf[rank * NvS_padded: rank * NvS_padded + NvS],
@@ -483,7 +465,9 @@ def _create_context(
         ctx['meta_buf_local'] = _ppu_memory.local_flat_region(
             meta_buf, rank, meta_chunk_padded, 0, meta_chunk_padded
         )
-        ctx['weight_slot_route'] = weight_slot_route
+    else:
+        ctx['primary_packed'] = torch.empty(R * S, dtype=torch.int32, device=dev)
+        ctx['builder_bar'] = torch.zeros(1, dtype=torch.int32, device=dev)
     _log_context_buffer_size(ctx)
     return ctx
 
@@ -649,7 +633,6 @@ class Buffer:
             'primary_packed',
             'kmask',
             'kidx_to_loff',
-            'weight_slot_route',
             'builder_bar',
         ):
             ctx.pop(key, None)
